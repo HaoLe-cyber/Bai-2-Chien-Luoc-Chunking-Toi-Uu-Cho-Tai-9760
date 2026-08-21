@@ -1,0 +1,199 @@
+import re
+import json
+from typing import List, Dict, Any, Optional
+from dataclasses import dataclass, field, asdict
+
+@dataclass
+class CRMChunk:
+    """
+    Data class đại diện cho một Chunk tài liệu CRM đã xử lý.
+    """
+    chunk_id: str
+    doc_id: str
+    content: str
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    word_count: int = 0
+    
+    def __post_init__(self):
+        self.word_count = len(self.content.split())
+
+class CRMDocumentChunker:
+    """
+    Bộ phân đoạn (Chunker) tối ưu hóa riêng cho tài liệu CRM.
+    Chiến lược:
+    1. Structure-Aware Chunking: Phân đoạn dựa trên cấu trúc (Header/Section/Fields).
+    2. Semantic Context Preservation: Giữ trọn vẹn ngữ cảnh hội thoại/ghi chú.
+    3. Metadata Enrichment: Tự động trích xuất và nhúng Metadata (Customer ID, Date, Agent, Ticket ID) 
+       vào từng chunk để phục vụ cho Hybrid Search & RAG.
+    """
+
+    def __init__(self, max_chunk_size: int = 300, overlap_size: int = 50):
+        """
+        Khởi tạo Chunker.
+        :param max_chunk_size: Số từ (words) tối đa cho 1 chunk.
+        :param overlap_size: Số từ đè lên nhau giữa các chunk gối đầu.
+        """
+        self.max_chunk_size = max_chunk_size
+        self.overlap_size = overlap_size
+
+    def extract_crm_metadata(self, raw_text: str) -> Dict[str, Any]:
+        """
+        Trích xuất thông tin định danh chính từ tài liệu CRM bằng Regex.
+        """
+        metadata = {}
+        
+        # Regex cho các trường dữ liệu CRM phổ biến
+        ticket_match = re.search(r"(?:Ticket ID|Mã yêu cầu):\s*([A-Z0-9-]+)", raw_text, re.IGNORECASE)
+        customer_match = re.search(r"(?:Customer ID|Mã khách hàng):\s*([A-Z0-9-]+)", raw_text, re.IGNORECASE)
+        agent_match = re.search(r"(?:Agent|Nhân viên):\s*([^\n]+)", raw_text, re.IGNORECASE)
+        date_match = re.search(r"(?:Date|Ngày tạo):\s*(\d{4}-\d{2}-\d{2}|\d{2}/\d{2}/\d{4})", raw_text, re.IGNORECASE)
+        status_match = re.search(r"(?:Status|Trạng thái):\s*([^\n]+)", raw_text, re.IGNORECASE)
+
+        if ticket_match: metadata["ticket_id"] = ticket_match.group(1).strip()
+        if customer_match: metadata["customer_id"] = customer_match.group(1).strip()
+        if agent_match: metadata["agent"] = agent_match.group(1).strip()
+        if date_match: metadata["date"] = date_match.group(1).strip()
+        if status_match: metadata["status"] = status_match.group(1).strip()
+
+        return metadata
+
+    def split_by_sections(self, text: str) -> List[Dict[str, str]]:
+        """
+        Chia nhỏ tài liệu CRM theo các Header/Section tự nhiên (ví dụ: Thông tin chung, Lịch sử trao đổi, Giải pháp).
+        """
+        # Nhận diện các tiêu đề như # Header, ## Header, HOẶC các tiêu đề viết hoa kết thúc bằng dấu hai chấm
+        section_pattern = r"(?=\n(?:[A-Z0-9\s_]{3,}:|#{1,4}\s+[^\n]+))"
+        raw_sections = re.split(section_pattern, text)
+        
+        sections = []
+        for sec in raw_sections:
+            sec_str = sec.strip()
+            if not sec_str:
+                continue
+            
+            lines = sec_str.split("\n")
+            header = lines[0].strip("# ").strip() if len(lines) > 0 else "General"
+            sections.append({
+                "header": header,
+                "content": sec_str
+            })
+            
+        return sections
+
+    def _recursive_word_split(self, text: str, max_words: int, overlap: int) -> List[str]:
+        """
+        Phân tách văn bản dài thành các đoạn nhỏ hơn nếu vượt quá max_words, dùng sliding window có overlap.
+        """
+        words = text.split()
+        if len(words) <= max_words:
+            return [text]
+
+        chunks = []
+        i = 0
+        while i < len(words):
+            chunk_words = words[i:i + max_words]
+            chunks.append(" ".join(chunk_words))
+            if i + max_words >= len(words):
+                break
+            i += (max_words - overlap)
+            
+        return chunks
+
+    def process_document(self, doc_id: str, raw_text: str) -> List[CRMChunk]:
+        """
+        Quy trình xử lý chính: Extract Metadata -> Section Split -> Semantic Recursive Split -> Inject Context.
+        """
+        global_metadata = self.extract_crm_metadata(raw_text)
+        sections = self.split_by_sections(raw_text)
+        
+        final_chunks: List[CRMChunk] = []
+        chunk_counter = 1
+
+        for section in sections:
+            header = section["header"]
+            sec_content = section["content"]
+            
+            # Chia nhỏ nếu Section quá dài
+            sub_texts = self._recursive_word_split(sec_content, self.max_chunk_size, self.overlap_size)
+            
+            for sub_index, sub_text in enumerate(sub_texts):
+                # Bổ sung thông tin ngữ cảnh đầu mỗi Chunk (Context Injection)
+                # Giúp Vector Database tìm kiếm đúng ngay cả khi chunk đứng độc lập
+                context_prefix = f"[Document ID: {doc_id} | Section: {header}]"
+                if "customer_id" in global_metadata:
+                    context_prefix += f" [Customer ID: {global_metadata['customer_id']}]"
+                if "ticket_id" in global_metadata:
+                    context_prefix += f" [Ticket ID: {global_metadata['ticket_id']}]"
+
+                full_chunk_text = f"{context_prefix}\n{sub_text}"
+
+                # Tổng hợp Metadata riêng cho Chunk
+                chunk_metadata = {
+                    **global_metadata,
+                    "section_header": header,
+                    "is_sub_chunk": len(sub_texts) > 1,
+                    "sub_chunk_index": sub_index + 1
+                }
+
+                chunk_obj = CRMChunk(
+                    chunk_id=f"{doc_id}_c{chunk_counter:03d}",
+                    doc_id=doc_id,
+                    content=full_chunk_text,
+                    metadata=chunk_metadata
+                )
+                
+                final_chunks.append(chunk_obj)
+                chunk_counter += 1
+
+        return final_chunks
+
+
+# ==========================================
+# DEMO VÀ CHẠY THỬ NGHIỆM (TEST CASES)
+# ==========================================
+if __name__ == "__main__":
+    # Dữ liệu CRM mẫu (Nhật ký hỗ trợ khách hàng hỗn hợp)
+    sample_crm_document = """
+    Ticket ID: TCK-89210
+    Customer ID: CUST-4412
+    Agent: Nguyen Van A
+    Date: 2024-03-15
+    Status: In Progress
+
+    THÔNG TIN KHÁCH HÀNG:
+    Khách hàng Doanh nghiệp VIP, công ty TNHH Giải pháp Công nghệ X. 
+    Gói dịch vụ đang sử dụng: Enterprise Cloud ERP.
+
+    MÔ TẢ SỰ CỐ:
+    Khách hàng báo lỗi không thể xuất báo cáo doanh thu quý 1/2024 ra file Excel. 
+    Hệ thống trả về mã lỗi HTTP 500 Server Error lúc 10:15 AM. 
+    Ảnh hưởng toàn bộ bộ phận Tài chính kế toán.
+
+    LỊCH SỬ TRAO ĐỔI:
+    - 10:20 AM (Agent): Đã tiếp nhận ticket và gửi mail xác nhận cho khách hàng.
+    - 10:35 AM (Tech Support): Kiểm tra log hệ thống, phát hiện Timeout kết nối tới Database do truy vấn báo cáo quá nặng.
+    - 11:00 AM (Agent): Gọi điện phản hồi khách hàng, hướng dẫn tạm thời lọc dữ liệu theo từng tháng thay vì cả quý trong lúc team Tech tối ưu Query.
+    - 11:30 AM (Customer): Xác nhận giải pháp tạm thời đã hoạt động, lọc theo tháng xuất thành công.
+
+    GIẢI PHÁP LÂU DÀI & HÀNH ĐỘNG tiếp theo:
+    1. Team DB thêm Index cho bảng Transaction_Logs.
+    2. Tăng Timeout giới hạn của API Export từ 30s lên 120s.
+    3. Dự kiến hoàn thành deploy bản hotfix trước 18:00 cùng ngày.
+    """
+
+    print("==================================================")
+    print("      KHỞI TẠO BỘ CHUNKER TỐI ƯU CHO CRM          ")
+    print("==================================================")
+    
+    chunker = CRMDocumentChunker(max_chunk_size=60, overlap_size=15)
+    chunks = chunker.process_document(doc_id="DOC_CRM_2024_001", raw_text=sample_crm_document)
+
+    print(f"\n[+] Tổng số chunks tạo ra: {len(chunks)}\n")
+
+    for idx, c in enumerate(chunks, 1):
+        print(f"--- CHUNK {idx} (ID: {c.chunk_id}) ---")
+        print(f"Word Count: {c.word_count}")
+        print("Metadata:", json.dumps(c.metadata, ensure_ascii=False))
+        print("Nội dung:")
+        print(c.content)
+        print("-" * 50 + "\n")
